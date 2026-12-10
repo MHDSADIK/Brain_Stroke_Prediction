@@ -6,6 +6,7 @@ from pathlib import Path
 import pickle
 import re
 import time
+from datetime import datetime
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -270,8 +271,9 @@ def page_predict():
 
 
 def page_performance():
-    hero("📊 Performance", "Compare every model trained in this session.")
-    scored = {k: v for k, v in st.session_state["registry"].items() if v["metrics"]}
+    hero("📊 Performance", "Compare the models of one training session.")
+    sid = session_filter("perf_session_filter", include_baseline=True)
+    scored = {} if sid is None else {k: v for k, v in registry_for(sid).items() if v["metrics"]}
     if not scored:
         st.info("Train a model to see metrics here.")
         return
@@ -432,19 +434,65 @@ def data_signature(df):
     return int(pd.util.hash_pandas_object(df, index=False).sum())
 
 
-def unique_auto_run(registry):
-    """Next run number whose model IDs don't clash with anything already in the registry."""
+BASELINE = "__baseline__"  # filter value for the pre-loaded baseline models (they belong to no training session)
+
+
+def new_training_id(registry):
+    """Next unused Training ID (T001, T002, …). IDs are never reused, so no session can overwrite another."""
     taken = {k.lower() for k in registry}
-    run = st.session_state.get("auto_run", 0) + 1
-    while any(f"{a} (auto #{run})".lower() in taken for a in ALGOS):
-        run += 1
-    return run
+    sessions = st.session_state.get("train_sessions", {})
+    n = st.session_state.get("auto_run", 0) + 1
+    while f"T{n:03d}" in sessions or any(f"{a} (T{n:03d})".lower() in taken for a in ALGOS):
+        n += 1
+    return n, f"T{n:03d}"
 
 
-def run_auto_training(clean):
+def session_label(sid):
+    if sid == BASELINE:
+        return "Baseline models (pre-loaded, not from a training run)"
+    s = st.session_state["train_sessions"][sid]
+    return f"{sid} · {s['created']} · {s['source']} · {len(s['keys'])} models"
+
+
+def session_filter(key, include_baseline=False):
+    """Dropdown of training sessions (newest first). Returns the chosen Training ID, BASELINE, or None.
+    The choice is remembered across pages in session state; `key` is the widget key."""
+    reg = st.session_state["registry"]
+    opts = list(st.session_state.get("train_sessions", {}))[::-1]
+    if include_baseline and any(v.get("metrics") and "session" not in v for v in reg.values()):
+        opts.append(BASELINE)
+    if not opts:
+        return None
+    current = st.session_state.get("active_session")
+
+    def remember():
+        st.session_state["active_session"] = st.session_state[key]
+        st.session_state.pop("auto_selected_model", None)  # model picker snaps back to the recommendation
+
+    return st.selectbox("Training session", opts, index=opts.index(current) if current in opts else 0,
+                        key=key, format_func=session_label, on_change=remember,
+                        help="Each training run has its own Training ID. Pick one to see only its models and results.")
+
+
+def session_models(sid):
+    """The stored models of one training session as {algorithm: entry}."""
+    reg = st.session_state["registry"]
+    keys = st.session_state["train_sessions"][sid]["keys"]
+    return {a: reg[k] for a, k in keys.items() if k in reg}
+
+
+def registry_for(sid):
+    """{registry key: entry} for one session, or for the baseline models when sid is BASELINE."""
+    reg = st.session_state["registry"]
+    if sid == BASELINE:
+        return {k: v for k, v in reg.items() if "session" not in v}
+    return {k: v for k, v in reg.items() if v.get("session") == sid}
+
+
+def run_auto_training(clean, source="dataset"):
     """Train every supported algorithm with its curated settings, showing live progress."""
     reg = st.session_state["registry"]
-    run = unique_auto_run(reg)
+    run, sid = new_training_id(reg)
     keys, times, failed = {}, {}, {}
     started = time.perf_counter()
     bar = st.progress(0.0, text="Preparing…")
@@ -460,8 +508,10 @@ def run_auto_training(clean):
                 st.write(f"❌ **{algo}** failed: {e}")
                 continue
             times[algo] = time.perf_counter() - t0
-            key = f"{algo} (auto #{run})"
-            res["id"] = key
+            key = f"{algo} ({sid})"
+            if key in reg:  # cannot happen (IDs are unique) – but never overwrite a stored model
+                raise RuntimeError(f"Model ID {key} already exists")
+            res["id"], res["session"] = key, sid
             reg[key] = res
             keys[algo] = key
             st.write(f"✅ **{algo}** trained in {times[algo]:.1f}s")
@@ -474,10 +524,14 @@ def run_auto_training(clean):
         st.error("None of the models could be trained on this dataset. See the messages above.")
         return
     st.session_state["auto_run"] = run
-    st.session_state["auto_results"] = {"run": run, "keys": keys, "times": times, "failed": failed,
-                                        "rows": len(clean), "total": total,
-                                        "sig": data_signature(clean)}
+    st.session_state.setdefault("train_sessions", {})[sid] = {
+        "id": sid, "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "source": source,
+        "rows": len(clean), "stroke_cases": int(clean["stroke"].sum()), "keys": keys, "times": times,
+        "failed": failed, "total": total, "sig": data_signature(clean)}
+    st.session_state["active_session"] = sid  # show the new session; earlier ones stay available
+    st.session_state.pop("auto_session_filter", None)
     st.session_state.pop("auto_selected_model", None)  # snap the picker back to the recommendation
+    st.success(f"Training session **{sid}** saved. Earlier sessions are kept separately.")
 
 
 def detect_task(entries):
@@ -560,16 +614,36 @@ def _reset_model_choice():
     st.session_state.pop("auto_selected_model", None)
 
 
+def render_session_history(sessions):
+    """Compact overview of every training session and its recommended model (by Overall Performance)."""
+    with st.expander(f"All training sessions ({len(sessions)})"):
+        rows = []
+        for sid, s_ in sessions.items():
+            ent = session_models(sid)
+            best = rank_models(ent, OVERALL)[0] if ent else "—"
+            rows.append({"Training ID": sid, "Created": s_["created"], "Dataset": s_["source"],
+                         "Patients": f"{s_['rows']:,}", "Stroke cases": f"{s_['stroke_cases']:,}",
+                         "Models": len(ent), "Recommended (overall)": best})
+        st.dataframe(pd.DataFrame(rows[::-1]), width="stretch", hide_index=True)
+
+
 def render_auto_results(clean):
     section("3 · Results")
-    state = st.session_state.get("auto_results")
-    reg = st.session_state["registry"]
-    entries = {a: reg[k] for a, k in (state or {}).get("keys", {}).items() if k in reg}
-    if not entries:
+    sessions = st.session_state.get("train_sessions", {})
+    if not sessions:
         st.info("Press **Train Models** to train and compare every algorithm.")
         return
+    sid = session_filter("auto_session_filter")
+    state = sessions[sid]
+    entries = session_models(sid)
+    if not entries:
+        st.info(f"Session {sid} has no stored models.")
+        return
+    render_session_history(sessions)
     if state["sig"] != data_signature(clean):
-        st.warning("These results were trained on a different dataset. Press **Train Models** to refresh them.")
+        st.warning(f"Session {sid} was trained on {state['source']} ({state['rows']:,} patients), which differs "
+                   "from the dataset currently loaded. Its results are unchanged; press **Train Models** to start "
+                   "a new session on the current data.")
     for algo, err in state["failed"].items():
         st.warning(f"{algo} could not be trained and is not listed: {err}")
 
@@ -586,7 +660,7 @@ def render_auto_results(clean):
     st.success(f"🏆 **Recommended: {best}** – best {label} ({value(best):.3f}).{runner}")
     if metric == "Accuracy":
         st.warning("Accuracy rewards models that rarely predict a stroke. Prefer ROC-AUC, F1 or Recall for screening.")
-    st.caption(f"Run #{state['run']} · {len(entries)} models · {state['rows']:,} patients "
+    st.caption(f"Training ID **{sid}** · {state['created']} · {state['source']} · {len(entries)} models · {state['rows']:,} patients "
                f"({int((1 - AUTO_TEST_SIZE) * 100)}/{int(AUTO_TEST_SIZE * 100)} stratified split, balancing on the "
                f"training set only) · {state['total']:.1f}s total")
 
@@ -674,7 +748,9 @@ def page_auto_train():
         st.caption("Shared steps: `Id` dropped, incomplete rows removed, stratified split before any balancing "
                    "(no leakage). Settings are curated defaults, not tuned on your data.")
     if st.button("🚀 Train Models", type="primary", width="stretch"):
-        run_auto_training(clean)
+        sig = st.session_state.get("auto_upload_sig")
+        source = (sig[0] if sig else "uploaded file") if "uploaded_df" in st.session_state else "bundled dataset"
+        run_auto_training(clean, source)
     render_auto_results(clean)
 
 
