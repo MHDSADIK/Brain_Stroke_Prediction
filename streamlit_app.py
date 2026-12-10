@@ -5,19 +5,24 @@ Run:  streamlit run streamlit_app.py
 from pathlib import Path
 import pickle
 import re
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import streamlit as st
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import BaggingClassifier, GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import GaussianNB
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.svm import SVC
 from sklearn.utils import resample
 
 st.set_page_config(page_title="Brain Stroke Prediction", page_icon="🧠", layout="wide")
@@ -78,7 +83,8 @@ def encode(df):
 
 
 # ───────────────────────── Training ─────────────────────────
-ALGOS = ["Random Forest", "Bagging", "Gradient Boosting", "Logistic Regression"]
+ALGOS = ["Random Forest", "Bagging", "Gradient Boosting", "Logistic Regression",
+         "Support Vector Machine", "K-Nearest Neighbors", "Naive Bayes"]
 IMBALANCE = ["Up-sample stroke cases (training set only)", "Class weights", "None"]
 # Cross-filter: which settings each algorithm actually uses
 USES = {
@@ -86,32 +92,20 @@ USES = {
     "Bagging": {"trees"},
     "Gradient Boosting": {"trees", "depth"},
     "Logistic Regression": {"class_weights"},
+    "Support Vector Machine": {"class_weights"},
+    "K-Nearest Neighbors": set(),
+    "Naive Bayes": set(),
 }
 
-
-def validate_model_id(raw_id, existing):
-    """Return (clean_id, error). Blank id is allowed (auto-named later)."""
-    mid = " ".join(raw_id.split())
-    if not mid:
-        return "", None
-    if not re.fullmatch(r"[A-Za-z0-9 _.\-]+", mid):
-        return mid, "Use only letters, numbers, spaces, '_', '-' and '.'."
-    if mid.lower() in {k.lower() for k in existing}:
-        return mid, f"ID '{mid}' is already used – choose a different one."
-    return mid, None
 
 def model_label(key, entry):
     """Dropdown label = algorithm name + unique ID (no repeat if the ID already starts with it)."""
     algo = entry.get("algo", "")
     return key if not algo or key.lower().startswith(algo.lower()) else f"{algo} · {key}"
 
-def imbalance_options(algo):
-    return [o for o in IMBALANCE if o != "Class weights" or "class_weights" in USES[algo]]
-
-
 def build_model(algo, p):
     cw = "balanced" if p["imbalance"] == "Class weights" else None
-    depth = p["max_depth"] or None
+    depth = p.get("max_depth") or None
     if algo == "Random Forest":
         return RandomForestClassifier(n_estimators=p["n_estimators"], max_depth=depth,
                                       class_weight=cw, random_state=p["seed"], n_jobs=-1)
@@ -120,7 +114,34 @@ def build_model(algo, p):
     if algo == "Gradient Boosting":
         return GradientBoostingClassifier(n_estimators=p["n_estimators"], max_depth=p["max_depth"] or 3,
                                           random_state=p["seed"])
-    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, class_weight=cw))
+    if algo == "Logistic Regression":
+        return make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, class_weight=cw))
+    # Distance / margin / probabilistic models: one-hot the categorical codes (they are arbitrary
+    # labels, not magnitudes) and scale the numeric columns.
+    if algo == "Support Vector Machine":
+        return make_pipeline(onehot_scaler(), SVC(C=p.get("C", 1.0), kernel="rbf", gamma="scale", class_weight=cw))
+    if algo == "K-Nearest Neighbors":
+        return make_pipeline(onehot_scaler(), KNeighborsClassifier(n_neighbors=p.get("n_neighbors", 15), n_jobs=-1))
+    if algo == "Naive Bayes":
+        return make_pipeline(onehot_scaler(), GaussianNB())
+    raise ValueError(f"Unsupported algorithm: {algo}")
+
+
+def positive_score(model, X):
+    """Stroke score in 0-1. Uses predict_proba when the model has it; the SVM exposes only a margin
+    (decision_function), which is squashed with a sigmoid. Either way it is a ranking score, not a
+    calibrated probability."""
+    if hasattr(model, "predict_proba"):
+        return model.predict_proba(X)[:, 1]
+    return 1.0 / (1.0 + np.exp(-np.clip(model.decision_function(X), -30, 30)))
+
+
+def onehot_scaler():
+    """Preprocessing for models fed plain NumPy arrays in FEATURES order (so Predict works unchanged)."""
+    cat = [FEATURES.index(c) for c in CATEGORICAL_MAPS]
+    num = [i for i in range(len(FEATURES)) if i not in cat]
+    return ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), cat),
+                              ("num", StandardScaler(), num)], sparse_threshold=0)  # dense: GaussianNB needs it
 
 
 def train_and_evaluate(raw, algo, p):
@@ -137,7 +158,7 @@ def train_and_evaluate(raw, algo, p):
         X_tr, y_tr = tr[FEATURES], tr["stroke"]
     model = build_model(algo, p).fit(X_tr.values, y_tr.values)
     pred = model.predict(X_te.values)
-    proba = model.predict_proba(X_te.values)[:, 1]
+    proba = positive_score(model, X_te.values)
     est = model[-1] if hasattr(model, "steps") else model
     imp = getattr(est, "feature_importances_", None)
     if imp is None and hasattr(est, "coef_"):
@@ -191,108 +212,17 @@ def page_home():
            ("Algorithms", len(ALGOS))])
     st.write("")
     c = st.columns(3)
-    c[0].markdown(card("🏋️ Train", "Pick an algorithm, tune its settings, handle class imbalance and train in one click."), unsafe_allow_html=True)
+    c[0].markdown(card("🚀 Upload & Train", "Upload a dataset and train every algorithm in one click, with the best model recommended."), unsafe_allow_html=True)
     c[1].markdown(card("🔮 Predict", "Enter a patient's details and get an instant result from any trained model."), unsafe_allow_html=True)
     c[2].markdown(card("📊 Compare", "See accuracy, recall, F1, ROC-AUC and confusion matrices side by side."), unsafe_allow_html=True)
     st.info("Educational project only – not a medical diagnosis tool.")
-
-
-def page_dataset():
-    hero("📁 Dataset", "Upload your own CSV or explore the bundled one. Uploaded data is also used for training.")
-    file = st.file_uploader("Drop a CSV file here", type="csv")
-    if file is not None:
-        try:
-            st.session_state["uploaded_df"] = pd.read_csv(file, encoding="unicode_escape")
-            st.success(f"Loaded {file.name}")
-        except Exception as e:
-            st.error(f"Error processing file: {e}")
-            return
-    df = active_dataset()
-    if df is None:
-        st.info("Upload a CSV to get started.")
-        return
-    stats([("Rows", f"{len(df):,}"), ("Columns", df.shape[1]), ("Missing values", int(df.isna().sum().sum())),
-           ("Stroke cases", f"{int(df['stroke'].sum()):,}" if "stroke" in df else "—")])
-    section("Preview")
-    st.dataframe(df.head(20), width="stretch", hide_index=True)
-    with st.expander("Column types"):
-        st.dataframe(pd.DataFrame({"dtype": df.dtypes.astype(str), "missing": df.isna().sum()}), width="stretch")
-
-
-def page_train():
-    hero("🏋️ Train a Model", "Choose an algorithm and settings, then train on the active dataset.")
-    raw = active_dataset()
-    if raw is None:
-        st.error("No dataset found. Upload one on the Dataset page.")
-        return
-    missing = [c for c in FEATURES + ["stroke"] if c not in raw.columns]
-    if missing:
-        st.error(f"Dataset is missing required columns: {missing}")
-        return
-
-    left, right = st.columns([1, 1.5], gap="large")
-    with left:
-        section("⚙️ Settings")
-        algo = st.selectbox("Algorithm", ALGOS)
-        imbalance = st.selectbox("Class imbalance handling", imbalance_options(algo))
-        test_size = st.slider("Test set size", 0.10, 0.40, 0.20, 0.05)
-        seed = st.number_input("Random seed", 0, 9999, 42)
-        n_est, depth = 100, 0
-        if "trees" in USES[algo]:
-            n_est = st.slider("Number of trees / estimators", 10, 500, 100, 10)
-        if "depth" in USES[algo]:
-            depth = st.slider("Max depth (0 = default)", 0, 30, 0)
-        model_id, id_error = validate_model_id(
-            st.text_input("Model ID (optional, must be unique)", max_chars=40, placeholder="e.g. rf-depth3-v1"),
-            st.session_state["registry"])
-        if id_error:
-            st.error(id_error)
-        go = st.button("🚀 Train model", width="stretch", disabled=bool(id_error))
-
-    with right:
-        if go:
-            p = dict(n_estimators=n_est, max_depth=depth, test_size=test_size, seed=int(seed), imbalance=imbalance)
-            with st.spinner("Training…"):
-                res = train_and_evaluate(raw, algo, p)
-            name, n = model_id, 1
-            while not name:
-                cand = f"{algo} · trained #{n}"
-                name = cand if cand.lower() not in {k.lower() for k in st.session_state["registry"]} else ""
-                n += 1
-            res["id"] = name
-            st.session_state["registry"][name] = res
-            st.session_state["last_trained"] = name
-        name = st.session_state.get("last_trained")
-        res = st.session_state["registry"].get(name) if name else None
-        if res is None:
-            st.markdown(card("No model trained yet", "Adjust the settings on the left and press <b>Train model</b>."),
-                        unsafe_allow_html=True)
-            return
-        section(f"✅ {name}")
-        stats([(k, f"{v:.3f}") for k, v in res["metrics"].items()][:4])
-        st.caption(f"Evaluated on {res['n_test']:,} held-out patients · ROC-AUC {res['metrics']['ROC-AUC']:.3f}")
-        c1, c2 = st.columns(2)
-        with c1:
-            fig, ax = plt.subplots(figsize=(4, 3.4))
-            sns.heatmap(res["cm"], annot=True, fmt="d", cmap="Purples", cbar=False, ax=ax,
-                        xticklabels=["No Stroke", "Stroke"], yticklabels=["No Stroke", "Stroke"])
-            ax.set_xlabel("Predicted"); ax.set_ylabel("Actual"); ax.set_title("Confusion matrix")
-            st.pyplot(fig); plt.close(fig)
-        with c2:
-            if res["importance"] is not None:
-                fig, ax = plt.subplots(figsize=(4, 3.4))
-                res["importance"].plot.barh(ax=ax, color="#6366f1")
-                ax.set_title("Feature importance")
-                st.pyplot(fig); plt.close(fig)
-        st.download_button("⬇️ Download model (.pkl)", pickle.dumps(res["model"]),
-                           file_name=re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") + ".pkl")
 
 
 def page_predict():
     hero("🔮 Predict", "Enter patient details and choose which model to use.")
     reg = st.session_state["registry"]
     if not reg:
-        st.error("No models yet – train one on the Train Model page.")
+        st.error("No models yet – train some on the Upload & Train page.")
         return
     names = list(reg)
     default = names.index(st.session_state["last_trained"]) if st.session_state.get("last_trained") in reg else 0
@@ -327,7 +257,7 @@ def page_predict():
         x = np.hstack([[[NEUTRAL_ID]], x])
     try:
         pred = int(model.predict(x)[0])
-        score = float(model.predict_proba(x)[0][1])
+        score = float(positive_score(model, x)[0])
     except Exception as e:
         st.error(f"Prediction error: {e}")
         return
@@ -336,7 +266,7 @@ def page_predict():
     st.progress(min(max(score, 0.0), 1.0), text=f"Model stroke score: {score:.0%}")
     st.caption("Scores are not calibrated real-world probabilities because training data is class-balanced.")
     if legacy_id:
-        st.warning("This pickle was trained with the `Id` column (data leakage). Retrain it on the Train Model page.")
+        st.warning("This pickle was trained with the `Id` column (data leakage). Retrain on the Upload & Train page.")
 
 
 def page_performance():
@@ -397,8 +327,359 @@ def page_charts():
             st.pyplot(fig); plt.close(fig)
 
 
+# ───────────────────────── Unified upload & train ─────────────────────────
+# Curated per-algorithm settings so no manual configuration is needed. They follow
+# the held-out results in the README (shallow trees / class weighting favour recall
+# on this ~5%-positive dataset). They are sensible defaults, not a per-dataset search.
+AUTO_SEED, AUTO_TEST_SIZE = 42, 0.20
+AUTO_CONFIGS = {
+    "Random Forest": dict(n_estimators=200, max_depth=3, imbalance="Class weights"),
+    "Bagging": dict(n_estimators=100, max_depth=0, imbalance=IMBALANCE[0]),
+    "Gradient Boosting": dict(n_estimators=50, max_depth=2, imbalance=IMBALANCE[0]),
+    "Logistic Regression": dict(n_estimators=100, max_depth=0, imbalance="Class weights"),
+    "Support Vector Machine": dict(C=1.0, imbalance="Class weights"),
+    "K-Nearest Neighbors": dict(n_neighbors=15, imbalance=IMBALANCE[0]),
+    "Naive Bayes": dict(imbalance=IMBALANCE[0]),
+}
+# Shown in "What will be trained" for models without tree settings
+AUTO_NOTES = {"Logistic Regression": "max_iter 2000", "Support Vector Machine": "RBF kernel, C=1.0, gamma='scale'",
+              "K-Nearest Neighbors": "k=15, uniform weights", "Naive Bayes": "Gaussian, default smoothing"}
+AUTO_PREPROCESSING = {"Logistic Regression": "Label encoding + standard scaling",
+                      **{a: "One-hot encoding + standard scaling"
+                         for a in ("Support Vector Machine", "K-Nearest Neighbors", "Naive Bayes")}}
+OVERALL = "Overall Performance"
+# metric -> (weight, higher_is_better, bounded_0_1). Weights per task sum to 1.
+# Classification weights favour ranking quality and minority-class metrics; Accuracy is
+# down-weighted because it is inflated by the ~95% majority class.
+METRIC_SPECS = {
+    "classification": {"ROC-AUC": (0.30, True, True), "F1": (0.25, True, True), "Recall": (0.20, True, True),
+                       "Precision": (0.15, True, True), "Accuracy": (0.10, True, True)},
+    "regression": {"R2": (0.50, True, True), "RMSE": (0.30, False, False), "MAE": (0.20, False, False)},
+}
+TIEBREAK = ("ROC-AUC", "F1", "Recall", "R2")
+CHART_COLORS = ["#6366f1", "#f97316", "#06b6d4", "#10b981", "#ec4899"]
+METRIC_HELP = {
+    OVERALL: "Weighted blend of all metrics (see the table below), so no single metric decides the winner.",
+    "ROC-AUC": "Threshold-independent ranking quality – a robust default on imbalanced data.",
+    "F1": "Balances precision and recall on the stroke class.",
+    "Recall": "Share of real strokes caught – favours screening, at the cost of false alarms.",
+    "Precision": "Share of predicted strokes that are real – favours fewer false alarms.",
+    "Accuracy": "Overall hit rate. Misleading here: predicting 'no stroke' for everyone scores ~95%.",
+}
+NUMERIC_COLS = ["age", "hypertension", "heart_disease", "avg_glucose_level", "bmi", "stroke"]
+CATEGORICAL_MAPS = {"gender": GENDER, "ever_married": MARRIED, "work_type": WORK,
+                    "Residence_type": RESIDENCE, "smoking_status": SMOKING}
+MIN_ROWS, MIN_PER_CLASS = 100, 10
+
+
+def read_uploaded_csv(file):
+    """Read an uploaded CSV (UTF-8 first, then the legacy encoding used elsewhere in the app)."""
+    last_err = None
+    for enc in ("utf-8-sig", "unicode_escape"):
+        try:
+            file.seek(0)
+            df = pd.read_csv(file, encoding=enc)
+            break
+        except UnicodeDecodeError as e:
+            last_err = e
+    else:
+        raise last_err
+    df.columns = df.columns.astype(str).str.strip()
+    if df.empty or df.shape[1] == 0:
+        raise ValueError("the file contains no data rows.")
+    return df
+
+
+def prepare_training_data(raw):
+    """Validate and clean a dataset for training. Returns (clean_df or None, errors, warnings)."""
+    errors, warnings = [], []
+    missing = [c for c in FEATURES + ["stroke"] if c not in raw.columns]
+    if missing:
+        return None, [f"Dataset is missing required columns: {missing}"], warnings
+    if "Id" in raw.columns:
+        warnings.append("`Id` column ignored – it leaks the target.")
+    df = raw[FEATURES + ["stroke"]].copy()
+    for c in NUMERIC_COLS:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for col, mp in CATEGORICAL_MAPS.items():
+        df[col] = df[col].astype("string").str.strip()
+        unknown = sorted(set(df[col].dropna()) - set(mp))
+        if unknown:
+            warnings.append(f"`{col}` has unrecognised values {unknown[:5]} – those rows are excluded.")
+    if df["stroke"].isna().all():
+        return None, ["The `stroke` column must contain numeric 0/1 values (1 = stroke)."], warnings
+    usable = encode(df)
+    dropped = len(df) - len(usable)
+    if dropped:
+        warnings.append(f"{dropped:,} of {len(df):,} rows have missing or unrecognised values and are excluded.")
+    if usable.empty:
+        return None, ["No usable rows remain after cleaning."], warnings
+    if not set(usable["stroke"].unique()) <= {0, 1}:
+        return None, ["The `stroke` column must contain only 0 and 1."], warnings
+    clean = df.loc[usable.index].copy()
+    clean["stroke"] = clean["stroke"].astype(int)
+    n_pos = int(clean["stroke"].sum())
+    n_neg = len(clean) - n_pos
+    if len(clean) < MIN_ROWS:
+        errors.append(f"Only {len(clean):,} usable rows – at least {MIN_ROWS} are needed to train and evaluate.")
+    if min(n_pos, n_neg) < MIN_PER_CLASS:
+        errors.append(f"Need at least {MIN_PER_CLASS} patients in each class "
+                      f"(found {n_pos} stroke / {n_neg} no-stroke).")
+    return (None if errors else clean), errors, warnings
+
+
+def data_signature(df):
+    return int(pd.util.hash_pandas_object(df, index=False).sum())
+
+
+def unique_auto_run(registry):
+    """Next run number whose model IDs don't clash with anything already in the registry."""
+    taken = {k.lower() for k in registry}
+    run = st.session_state.get("auto_run", 0) + 1
+    while any(f"{a} (auto #{run})".lower() in taken for a in ALGOS):
+        run += 1
+    return run
+
+
+def run_auto_training(clean):
+    """Train every supported algorithm with its curated settings, showing live progress."""
+    reg = st.session_state["registry"]
+    run = unique_auto_run(reg)
+    keys, times, failed = {}, {}, {}
+    started = time.perf_counter()
+    bar = st.progress(0.0, text="Preparing…")
+    with st.status("Training all models…", expanded=True) as status:
+        for i, algo in enumerate(ALGOS):
+            bar.progress(i / len(ALGOS), text=f"Training {algo} ({i + 1}/{len(ALGOS)})…")
+            p = dict(AUTO_CONFIGS[algo], test_size=AUTO_TEST_SIZE, seed=AUTO_SEED)
+            t0 = time.perf_counter()
+            try:
+                res = train_and_evaluate(clean, algo, p)
+            except Exception as e:  # one failing algorithm must not stop the others
+                failed[algo] = str(e)
+                st.write(f"❌ **{algo}** failed: {e}")
+                continue
+            times[algo] = time.perf_counter() - t0
+            key = f"{algo} (auto #{run})"
+            res["id"] = key
+            reg[key] = res
+            keys[algo] = key
+            st.write(f"✅ **{algo}** trained in {times[algo]:.1f}s")
+        total = time.perf_counter() - started
+        bar.progress(1.0, text="Training complete" if keys else "Training failed")
+        status.update(label=f"Trained {len(keys)} of {len(ALGOS)} models in {total:.1f}s"
+                      if keys else "Training failed",
+                      state="complete" if keys else "error", expanded=bool(failed))
+    if not keys:
+        st.error("None of the models could be trained on this dataset. See the messages above.")
+        return
+    st.session_state["auto_run"] = run
+    st.session_state["auto_results"] = {"run": run, "keys": keys, "times": times, "failed": failed,
+                                        "rows": len(clean), "total": total,
+                                        "sig": data_signature(clean)}
+    st.session_state.pop("auto_selected_model", None)  # snap the picker back to the recommendation
+
+
+def detect_task(entries):
+    """'regression' if the models report regression metrics, otherwise 'classification'."""
+    names = {m for e in entries.values() for m in e["metrics"]}
+    return "regression" if names & {"RMSE", "MAE", "R2"} and not names & {"F1", "ROC-AUC"} else "classification"
+
+
+def recommend_options(task):
+    return [OVERALL] + list(METRIC_SPECS[task])
+
+
+def normalize_metric(values, higher_is_better, bounded):
+    """Map {model: raw value} to {model: 0..1, 1 = best}. Missing/NaN values score 0.
+    Bounded 0-1 metrics keep their meaning (clipped); unbounded ones (RMSE, MAE) are min-max
+    scaled across the models, with all-equal values scoring 1."""
+    vals = {k: (float(v) if v is not None and np.isfinite(v) else np.nan) for k, v in values.items()}
+    finite = [v for v in vals.values() if np.isfinite(v)]
+    out = {}
+    for k, v in vals.items():
+        if not np.isfinite(v):
+            out[k] = 0.0
+        elif bounded:
+            v = min(max(v, 0.0), 1.0)
+            out[k] = v if higher_is_better else 1.0 - v
+        else:
+            lo, hi = min(finite), max(finite)
+            out[k] = 1.0 if hi == lo else ((v - lo) / (hi - lo) if higher_is_better else (hi - v) / (hi - lo))
+    return out
+
+
+def overall_scores(entries, task=None):
+    """Weighted mean of normalised metrics (0..1, higher is better) for every model."""
+    task = task or detect_task(entries)
+    spec = {m: v for m, v in METRIC_SPECS[task].items() if all(m in e["metrics"] for e in entries.values())}
+    total = sum(w for w, _, _ in spec.values())
+    scores = {a: 0.0 for a in entries}
+    for m, (w, higher, bounded) in spec.items():
+        norm = normalize_metric({a: e["metrics"][m] for a, e in entries.items()}, higher, bounded)
+        for a in entries:
+            scores[a] += w / total * norm[a]
+    return scores
+
+
+def rank_models(entries, metric, task=None, scores=None):
+    """Algorithms sorted best-first by `metric` or OVERALL (ties broken by ROC-AUC, F1, Recall, R2)."""
+    task = task or detect_task(entries)
+    if metric == OVERALL:
+        primary = scores or overall_scores(entries, task)
+    else:
+        higher = METRIC_SPECS[task][metric][1]
+        primary = {a: (1 if higher else -1) * entries[a]["metrics"][metric] for a in entries}
+    tie = [m for m in TIEBREAK if m != metric and all(m in e["metrics"] for e in entries.values())]
+    return sorted(entries, key=lambda a: (-primary[a],) + tuple(-entries[a]["metrics"][m] for m in tie))
+
+
+def render_model_report(name, res):
+    section(f"🔍 {name}")
+    stats([(k, f"{v:.3f}") for k, v in res["metrics"].items()])
+    st.caption(f"Evaluated on {res['n_test']:,} held-out patients.")
+    c1, c2 = st.columns(2)
+    with c1:
+        if res.get("cm") is not None:
+            fig, ax = plt.subplots(figsize=(4, 3.4))
+            sns.heatmap(res["cm"], annot=True, fmt="d", cmap="Purples", cbar=False, ax=ax,
+                        xticklabels=["No Stroke", "Stroke"], yticklabels=["No Stroke", "Stroke"])
+            ax.set_xlabel("Predicted"); ax.set_ylabel("Actual"); ax.set_title("Confusion matrix")
+            st.pyplot(fig); plt.close(fig)
+    with c2:
+        if res["importance"] is not None:
+            fig, ax = plt.subplots(figsize=(4, 3.4))
+            res["importance"].plot.barh(ax=ax, color="#6366f1")
+            ax.set_title("Feature importance")
+            st.pyplot(fig); plt.close(fig)
+    st.download_button("⬇️ Download model (.pkl)", pickle.dumps(res["model"]),
+                       file_name=re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") + ".pkl")
+
+
+def _reset_model_choice():
+    st.session_state.pop("auto_selected_model", None)
+
+
+def render_auto_results(clean):
+    section("3 · Results")
+    state = st.session_state.get("auto_results")
+    reg = st.session_state["registry"]
+    entries = {a: reg[k] for a, k in (state or {}).get("keys", {}).items() if k in reg}
+    if not entries:
+        st.info("Press **Train Models** to train and compare every algorithm.")
+        return
+    if state["sig"] != data_signature(clean):
+        st.warning("These results were trained on a different dataset. Press **Train Models** to refresh them.")
+    for algo, err in state["failed"].items():
+        st.warning(f"{algo} could not be trained and is not listed: {err}")
+
+    task = detect_task(entries)
+    metric = st.selectbox("Recommend the best model by", recommend_options(task), key="auto_metric",
+                          on_change=_reset_model_choice, help="Changing this re-ranks the models instantly.")
+    st.caption(METRIC_HELP.get(metric, ""))
+    scores = overall_scores(entries, task)
+    value = (lambda a: scores[a]) if metric == OVERALL else (lambda a: entries[a]["metrics"][metric])
+    label = "overall score" if metric == OVERALL else metric
+    order = rank_models(entries, metric, task, scores)
+    best = order[0]
+    runner = f" Runner-up: {order[1]} ({value(order[1]):.3f})." if len(order) > 1 else ""
+    st.success(f"🏆 **Recommended: {best}** – best {label} ({value(best):.3f}).{runner}")
+    if metric == "Accuracy":
+        st.warning("Accuracy rewards models that rarely predict a stroke. Prefer ROC-AUC, F1 or Recall for screening.")
+    st.caption(f"Run #{state['run']} · {len(entries)} models · {state['rows']:,} patients "
+               f"({int((1 - AUTO_TEST_SIZE) * 100)}/{int(AUTO_TEST_SIZE * 100)} stratified split, balancing on the "
+               f"training set only) · {state['total']:.1f}s total")
+
+    spec = METRIC_SPECS[task]
+    cols = list(next(iter(entries.values()))["metrics"])
+    table = pd.DataFrame({f"{i}. {a}" + (" ⭐" if a == best else ""):
+                          {"Overall": scores[a], **entries[a]["metrics"],
+                           "Train time (s)": state["times"].get(a, float("nan"))}
+                          for i, a in enumerate(order, 1)}).T
+    table.index.name = "Rank · Model"
+    shade = ["Overall"] + [m for m in cols if spec.get(m, (0, True))[1]]
+    st.dataframe(table.style.format({**{m: "{:.3f}" for m in ["Overall"] + cols}, "Train time (s)": "{:.1f}"})
+                 .background_gradient(cmap="Purples", subset=shade, axis=0), width="stretch")
+    chart = [m for m in cols if spec.get(m, (0, True, False))[2]]  # bounded 0-1 metrics share one axis
+    st.bar_chart(table[chart], color=CHART_COLORS[:len(chart)])
+    with st.expander("How is Overall Performance calculated?"):
+        st.dataframe(pd.DataFrame([{"Metric": m, "Weight": f"{w:.0%}",
+                                    "Direction": "higher is better" if hi else "lower is better",
+                                    "Normalisation": "used as-is (0–1)" if b else "min–max across models"}
+                                   for m, (w, hi, b) in spec.items()]), width="stretch", hide_index=True)
+        st.caption("Each metric is scaled to 0–1 (1 = best), multiplied by its weight and summed, so the score "
+                   "also lies in 0–1. Accuracy has the lowest weight because it is inflated by the ~95% "
+                   "no-stroke majority. Scores compare the models in this run; they are not absolute quality.")
+
+    section("4 · Choose a model")
+    chosen = st.selectbox(
+        "Model to inspect and use for predictions", order, key="auto_selected_model",
+        format_func=lambda a: f"{a}{' ⭐ recommended' if a == best else ''} – {label} {value(a):.3f}")
+    key = state["keys"][chosen]
+    st.session_state["last_trained"] = key  # Predict page defaults to the model chosen here
+    st.caption(f"The Predict page will pre-select **{key}**." if chosen != best
+               else f"The Predict page will pre-select the recommended model (**{key}**).")
+    render_model_report(key, entries[chosen])
+
+
+def page_auto_train():
+    hero("🚀 Upload & Train", "Upload a dataset, train every algorithm with tuned settings in one click, and pick the best model.")
+
+    section("1 · Dataset")
+    file = st.file_uploader("Drop a CSV file here", type="csv", key="auto_upload")
+    if file is not None:
+        sig = (file.name, file.size, getattr(file, "file_id", None))
+        if st.session_state.get("auto_upload_sig") != sig:  # parse once per upload, not on every rerun
+            try:
+                st.session_state["uploaded_df"] = read_uploaded_csv(file)
+                st.session_state["auto_upload_sig"] = sig
+                st.success(f"Loaded {file.name}")
+            except Exception as e:
+                st.error(f"Error processing file: {e}")
+                return
+    raw = active_dataset()
+    if raw is None:
+        st.info("Upload a CSV to get started. It needs these columns: " + ", ".join(FEATURES + ["stroke"]) + ".")
+        return
+    st.caption("Using the **uploaded** dataset." if "uploaded_df" in st.session_state
+               else "Using the **bundled** dataset.")
+    stroke = pd.to_numeric(raw["stroke"], errors="coerce") if "stroke" in raw else None
+    stats([("Rows", f"{len(raw):,}"), ("Columns", raw.shape[1]), ("Missing values", int(raw.isna().sum().sum())),
+           ("Stroke cases", f"{int(stroke.sum()):,}" if stroke is not None else "—")])
+    with st.expander("Preview & column types"):
+        st.dataframe(raw.head(20), width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame({"dtype": raw.dtypes.astype(str), "missing": raw.isna().sum()}), width="stretch")
+
+    clean, errors, warnings = prepare_training_data(raw)
+    for msg in errors:
+        st.error(msg)
+    if clean is None:
+        return
+    for msg in warnings:
+        st.warning(msg)
+    n_pos = int(clean["stroke"].sum())
+    st.caption(f"✅ {len(clean):,} patients ready for training ({n_pos:,} stroke / {len(clean) - n_pos:,} no stroke).")
+
+    section("2 · Train")
+    with st.expander("What will be trained"):
+        rows = []
+        for a in ALGOS:
+            c = AUTO_CONFIGS[a]
+            hp = ([f"{c['n_estimators']} trees"] if "trees" in USES[a] else []) + \
+                 ([f"max depth {c['max_depth']}"] if "depth" in USES[a] else [])
+            rows.append({"Algorithm": a, "Hyperparameters": ", ".join(hp) or AUTO_NOTES.get(a, "defaults"),
+                         "Class imbalance": c["imbalance"].replace(" (training set only)", ""),
+                         "Preprocessing": AUTO_PREPROCESSING.get(a, "Label encoding")})
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.caption("Shared steps: `Id` dropped, incomplete rows removed, stratified split before any balancing "
+                   "(no leakage). Settings are curated defaults, not tuned on your data.")
+    if st.button("🚀 Train Models", type="primary", width="stretch"):
+        run_auto_training(clean)
+    render_auto_results(clean)
+
+
 # ───────────────────────── Navigation ─────────────────────────
-PAGES = {"🏠 Home": page_home, "📁 Dataset": page_dataset, "🏋️ Train Model": page_train,
+PAGES = {"🏠 Home": page_home, "🚀 Upload & Train": page_auto_train,
          "🔮 Predict": page_predict, "📊 Performance": page_performance, "📈 Explore": page_charts}
 init_registry()
 st.sidebar.title("Stroke Prediction")
