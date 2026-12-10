@@ -87,16 +87,118 @@ def encode(df):
 ALGOS = ["Random Forest", "Bagging", "Gradient Boosting", "Logistic Regression",
          "Support Vector Machine", "K-Nearest Neighbors", "Naive Bayes"]
 IMBALANCE = ["Up-sample stroke cases (training set only)", "Class weights", "None"]
-# Cross-filter: which settings each algorithm actually uses
-USES = {
-    "Random Forest": {"trees", "depth", "class_weights"},
-    "Bagging": {"trees"},
-    "Gradient Boosting": {"trees", "depth"},
-    "Logistic Regression": {"class_weights"},
-    "Support Vector Machine": {"class_weights"},
-    "K-Nearest Neighbors": set(),
-    "Naive Bayes": set(),
+_IMB_UP = [IMBALANCE[0], IMBALANCE[2]]  # algorithms without a class_weight option
+
+
+def _p(key, label, kind, default, **kw):
+    return dict(key=key, label=label, kind=kind, default=default, **kw)
+
+
+# Hyperparameters each algorithm exposes. `default` is the recommended value. The defaults are
+# the single source of truth for "Recommended defaults" mode; custom mode only ever builds NEW dicts,
+# so editing parameters can never change them.
+PARAM_SPECS = {
+    "Random Forest": [
+        _p("n_estimators", "Number of trees", "int", 200, lo=10, hi=2000, step=10,
+           help="More trees are more stable but slower."),
+        _p("max_depth", "Max depth (0 = unlimited)", "int", 3, lo=0, hi=50, step=1,
+           help="Shallow trees generalise better on this imbalanced data."),
+        _p("min_samples_leaf", "Min samples per leaf", "int", 1, lo=1, hi=200, step=1,
+           help="Larger values smooth the model and reduce overfitting."),
+        _p("max_features", "Features per split", "choice", "sqrt", options=["sqrt", "log2", "all"]),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[1], options=IMBALANCE),
+    ],
+    "Bagging": [
+        _p("n_estimators", "Number of estimators", "int", 100, lo=10, hi=1000, step=10),
+        _p("max_samples", "Sample fraction per estimator", "float", 1.0, lo=0.1, hi=1.0, step=0.05),
+        _p("max_features", "Feature fraction per estimator", "float", 1.0, lo=0.1, hi=1.0, step=0.05),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[0], options=_IMB_UP),
+    ],
+    "Gradient Boosting": [
+        _p("n_estimators", "Number of trees", "int", 50, lo=10, hi=1000, step=10),
+        _p("max_depth", "Max depth", "int", 2, lo=1, hi=10, step=1),
+        _p("learning_rate", "Learning rate", "float", 0.1, lo=0.001, hi=1.0, step=0.01, fmt="%.3f",
+           help="Lower rates need more trees."),
+        _p("subsample", "Subsample fraction", "float", 1.0, lo=0.1, hi=1.0, step=0.05),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[0], options=_IMB_UP),
+    ],
+    "Logistic Regression": [
+        _p("C", "Inverse regularisation (C)", "float", 1.0, lo=0.001, hi=1000.0, step=0.1, fmt="%.3f",
+           help="Smaller C = stronger regularisation."),
+        _p("max_iter", "Max iterations", "int", 2000, lo=100, hi=20000, step=100),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[1], options=IMBALANCE),
+    ],
+    "Support Vector Machine": [
+        _p("C", "Regularisation (C)", "float", 1.0, lo=0.01, hi=1000.0, step=0.1, fmt="%.2f"),
+        _p("kernel", "Kernel", "choice", "rbf", options=["rbf", "linear", "poly", "sigmoid"]),
+        _p("gamma", "Gamma", "choice", "scale", options=["scale", "auto"],
+           help="Ignored by the linear kernel."),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[1], options=IMBALANCE),
+    ],
+    "K-Nearest Neighbors": [
+        _p("n_neighbors", "Neighbors (k)", "int", 15, lo=1, hi=200, step=1),
+        _p("weights", "Neighbor weighting", "choice", "uniform", options=["uniform", "distance"]),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[0], options=_IMB_UP),
+    ],
+    "Naive Bayes": [
+        _p("var_smoothing", "Variance smoothing", "choice", 1e-9,
+           options=[1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3]),
+        _p("imbalance", "Class imbalance", "choice", IMBALANCE[0], options=_IMB_UP),
+    ],
 }
+DEFAULT_PARAMS = {a: {s["key"]: s["default"] for s in specs} for a, specs in PARAM_SPECS.items()}
+
+
+def hp(algo, p, key):
+    """Hyperparameter `key` from p, falling back to the recommended default."""
+    v = p.get(key)
+    return DEFAULT_PARAMS[algo][key] if v is None else v
+
+
+def validate_params(algo, p, n_train=None):
+    """Return a list of human-readable problems with the parameters of one algorithm (empty = valid)."""
+    errors = []
+    for s in PARAM_SPECS[algo]:
+        v, name = p.get(s["key"]), f"{algo} – {s['label']}"
+        if v is None or isinstance(v, bool) or (isinstance(v, float) and not np.isfinite(v)):
+            errors.append(f"{name}: a valid value is required.")
+        elif s["kind"] == "choice":
+            if v not in s["options"]:
+                errors.append(f"{name}: '{v}' is not one of {s['options']}.")
+        elif not isinstance(v, (int, float, np.integer, np.floating)):
+            errors.append(f"{name}: must be a number.")
+        elif s["kind"] == "int" and float(v) != int(v):
+            errors.append(f"{name}: must be a whole number.")
+        elif not s["lo"] <= v <= s["hi"]:
+            errors.append(f"{name}: {v} is outside the allowed range {s['lo']} – {s['hi']}.")
+    if not errors and algo == "K-Nearest Neighbors" and n_train and p["n_neighbors"] > n_train:
+        errors.append(f"{algo} – Neighbors (k): {p['n_neighbors']} exceeds the ~{n_train:,} training rows.")
+    return errors
+
+
+def coerce_params(algo, p):
+    """Cast validated values to their native types (int / float) and fill anything missing with defaults."""
+    out = {}
+    for s in PARAM_SPECS[algo]:
+        v = hp(algo, p, s["key"])
+        out[s["key"]] = int(round(v)) if s["kind"] == "int" else float(v) if s["kind"] == "float" else v
+    return out
+
+
+def _fmt_val(v):
+    if isinstance(v, str):
+        return v.replace(" (training set only)", "")
+    return f"{v:g}" if isinstance(v, float) else str(v)
+
+
+def describe_params(algo, p, skip=("imbalance",)):
+    return ", ".join(f"{s['key']}={_fmt_val(hp(algo, p, s['key']))}"
+                     for s in PARAM_SPECS[algo] if s["key"] not in skip)
+
+
+def changed_params(algo, p):
+    """Names of the parameters that differ from the recommended defaults."""
+    return [s["key"] for s in PARAM_SPECS[algo] if hp(algo, p, s["key"]) != s["default"]]
 
 
 def model_label(key, entry):
@@ -106,25 +208,31 @@ def model_label(key, entry):
 
 def build_model(algo, p):
     cw = "balanced" if p["imbalance"] == "Class weights" else None
-    depth = p.get("max_depth") or None
+    g = lambda key: hp(algo, p, key)
     if algo == "Random Forest":
-        return RandomForestClassifier(n_estimators=p["n_estimators"], max_depth=depth,
+        mf = g("max_features")
+        return RandomForestClassifier(n_estimators=g("n_estimators"), max_depth=g("max_depth") or None,
+                                      min_samples_leaf=g("min_samples_leaf"),
+                                      max_features=None if mf == "all" else mf,
                                       class_weight=cw, random_state=p["seed"], n_jobs=-1)
     if algo == "Bagging":
-        return BaggingClassifier(n_estimators=p["n_estimators"], random_state=p["seed"])
+        return BaggingClassifier(n_estimators=g("n_estimators"), max_samples=g("max_samples"),
+                                 max_features=g("max_features"), random_state=p["seed"])
     if algo == "Gradient Boosting":
-        return GradientBoostingClassifier(n_estimators=p["n_estimators"], max_depth=p["max_depth"] or 3,
+        return GradientBoostingClassifier(n_estimators=g("n_estimators"), max_depth=g("max_depth") or 3,
+                                          learning_rate=g("learning_rate"), subsample=g("subsample"),
                                           random_state=p["seed"])
     if algo == "Logistic Regression":
-        return make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, class_weight=cw))
+        return make_pipeline(StandardScaler(), LogisticRegression(C=g("C"), max_iter=g("max_iter"), class_weight=cw))
     # Distance / margin / probabilistic models: one-hot the categorical codes (they are arbitrary
     # labels, not magnitudes) and scale the numeric columns.
     if algo == "Support Vector Machine":
-        return make_pipeline(onehot_scaler(), SVC(C=p.get("C", 1.0), kernel="rbf", gamma="scale", class_weight=cw))
+        return make_pipeline(onehot_scaler(), SVC(C=g("C"), kernel=g("kernel"), gamma=g("gamma"), class_weight=cw))
     if algo == "K-Nearest Neighbors":
-        return make_pipeline(onehot_scaler(), KNeighborsClassifier(n_neighbors=p.get("n_neighbors", 15), n_jobs=-1))
+        return make_pipeline(onehot_scaler(), KNeighborsClassifier(n_neighbors=g("n_neighbors"),
+                                                                   weights=g("weights"), n_jobs=-1))
     if algo == "Naive Bayes":
-        return make_pipeline(onehot_scaler(), GaussianNB())
+        return make_pipeline(onehot_scaler(), GaussianNB(var_smoothing=g("var_smoothing")))
     raise ValueError(f"Unsupported algorithm: {algo}")
 
 
@@ -164,6 +272,8 @@ def train_and_evaluate(raw, algo, p):
     imp = getattr(est, "feature_importances_", None)
     if imp is None and hasattr(est, "coef_"):
         imp = np.abs(est.coef_[0])
+    if imp is not None and len(imp) != len(FEATURES):
+        imp = None  # e.g. linear SVM on one-hot columns: coefficients no longer map 1:1 to the input features
     return {
         "model": model, "algo": algo, "params": p, "n_test": len(y_te),
         "metrics": {"Accuracy": accuracy_score(y_te, pred),
@@ -330,22 +440,12 @@ def page_charts():
 
 
 # ───────────────────────── Unified upload & train ─────────────────────────
-# Curated per-algorithm settings so no manual configuration is needed. They follow
-# the held-out results in the README (shallow trees / class weighting favour recall
-# on this ~5%-positive dataset). They are sensible defaults, not a per-dataset search.
+# Recommended per-algorithm settings (DEFAULT_PARAMS, defined with PARAM_SPECS above) need no manual
+# configuration. They follow the held-out results in the README (shallow trees / class weighting
+# favour recall on this ~5%-positive dataset). They are sensible defaults, not a per-dataset search.
+# Users may switch to custom parameters per training session; the defaults are never modified.
 AUTO_SEED, AUTO_TEST_SIZE = 42, 0.20
-AUTO_CONFIGS = {
-    "Random Forest": dict(n_estimators=200, max_depth=3, imbalance="Class weights"),
-    "Bagging": dict(n_estimators=100, max_depth=0, imbalance=IMBALANCE[0]),
-    "Gradient Boosting": dict(n_estimators=50, max_depth=2, imbalance=IMBALANCE[0]),
-    "Logistic Regression": dict(n_estimators=100, max_depth=0, imbalance="Class weights"),
-    "Support Vector Machine": dict(C=1.0, imbalance="Class weights"),
-    "K-Nearest Neighbors": dict(n_neighbors=15, imbalance=IMBALANCE[0]),
-    "Naive Bayes": dict(imbalance=IMBALANCE[0]),
-}
-# Shown in "What will be trained" for models without tree settings
-AUTO_NOTES = {"Logistic Regression": "max_iter 2000", "Support Vector Machine": "RBF kernel, C=1.0, gamma='scale'",
-              "K-Nearest Neighbors": "k=15, uniform weights", "Naive Bayes": "Gaussian, default smoothing"}
+MODE_DEFAULT, MODE_CUSTOM = "Recommended defaults", "Custom parameters"
 AUTO_PREPROCESSING = {"Logistic Regression": "Label encoding + standard scaling",
                       **{a: "One-hot encoding + standard scaling"
                          for a in ("Support Vector Machine", "K-Nearest Neighbors", "Naive Bayes")}}
@@ -489,8 +589,10 @@ def registry_for(sid):
     return {k: v for k, v in reg.items() if v.get("session") == sid}
 
 
-def run_auto_training(clean, source="dataset"):
-    """Train every supported algorithm with its curated settings, showing live progress."""
+def run_auto_training(clean, source="dataset", params=None, mode=MODE_DEFAULT):
+    """Train every supported algorithm (recommended defaults unless `params` is given), showing live progress.
+    The exact hyperparameters are stored on each model and on the training session."""
+    params = {a: dict((params or {}).get(a) or DEFAULT_PARAMS[a]) for a in ALGOS}  # private copy for this session
     reg = st.session_state["registry"]
     run, sid = new_training_id(reg)
     keys, times, failed = {}, {}, {}
@@ -499,7 +601,7 @@ def run_auto_training(clean, source="dataset"):
     with st.status("Training all models…", expanded=True) as status:
         for i, algo in enumerate(ALGOS):
             bar.progress(i / len(ALGOS), text=f"Training {algo} ({i + 1}/{len(ALGOS)})…")
-            p = dict(AUTO_CONFIGS[algo], test_size=AUTO_TEST_SIZE, seed=AUTO_SEED)
+            p = dict(params[algo], test_size=AUTO_TEST_SIZE, seed=AUTO_SEED)
             t0 = time.perf_counter()
             try:
                 res = train_and_evaluate(clean, algo, p)
@@ -511,7 +613,7 @@ def run_auto_training(clean, source="dataset"):
             key = f"{algo} ({sid})"
             if key in reg:  # cannot happen (IDs are unique) – but never overwrite a stored model
                 raise RuntimeError(f"Model ID {key} already exists")
-            res["id"], res["session"] = key, sid
+            res["id"], res["session"], res["param_mode"] = key, sid, mode
             reg[key] = res
             keys[algo] = key
             st.write(f"✅ **{algo}** trained in {times[algo]:.1f}s")
@@ -527,7 +629,8 @@ def run_auto_training(clean, source="dataset"):
     st.session_state.setdefault("train_sessions", {})[sid] = {
         "id": sid, "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "source": source,
         "rows": len(clean), "stroke_cases": int(clean["stroke"].sum()), "keys": keys, "times": times,
-        "failed": failed, "total": total, "sig": data_signature(clean)}
+        "failed": failed, "total": total, "sig": data_signature(clean),
+        "param_mode": mode, "params": {a: dict(v) for a, v in params.items()}}
     st.session_state["active_session"] = sid  # show the new session; earlier ones stay available
     st.session_state.pop("auto_session_filter", None)
     st.session_state.pop("auto_selected_model", None)  # snap the picker back to the recommendation
@@ -592,6 +695,16 @@ def render_model_report(name, res):
     section(f"🔍 {name}")
     stats([(k, f"{v:.3f}") for k, v in res["metrics"].items()])
     st.caption(f"Evaluated on {res['n_test']:,} held-out patients.")
+    if res.get("params") and res.get("algo") in PARAM_SPECS:
+        with st.expander(f"Hyperparameters used ({res.get('param_mode', MODE_DEFAULT)})"):
+            p = res["params"]
+            st.dataframe(pd.DataFrame(
+                [{"Parameter": s["label"], "Value": _fmt_val(hp(res["algo"], p, s["key"])),
+                  "Recommended": _fmt_val(s["default"])} for s in PARAM_SPECS[res["algo"]]]
+                + [{"Parameter": "Test split", "Value": f"{p.get('test_size', AUTO_TEST_SIZE):.0%}", "Recommended": "20%"},
+                   {"Parameter": "Random seed", "Value": str(p.get("seed", AUTO_SEED)), "Recommended": str(AUTO_SEED)}]),
+                width="stretch", hide_index=True)
+            st.caption(f"Saved with model **{res.get('id', name)}** · Training ID **{res.get('session', '—')}**.")
     c1, c2 = st.columns(2)
     with c1:
         if res.get("cm") is not None:
@@ -623,6 +736,7 @@ def render_session_history(sessions):
             best = rank_models(ent, OVERALL)[0] if ent else "—"
             rows.append({"Training ID": sid, "Created": s_["created"], "Dataset": s_["source"],
                          "Patients": f"{s_['rows']:,}", "Stroke cases": f"{s_['stroke_cases']:,}",
+                         "Parameters": s_.get("param_mode", MODE_DEFAULT),
                          "Models": len(ent), "Recommended (overall)": best})
         st.dataframe(pd.DataFrame(rows[::-1]), width="stretch", hide_index=True)
 
@@ -646,6 +760,9 @@ def render_auto_results(clean):
                    "a new session on the current data.")
     for algo, err in state["failed"].items():
         st.warning(f"{algo} could not be trained and is not listed: {err}")
+    if state.get("params"):
+        with st.expander(f"Hyperparameters used in {sid} ({state.get('param_mode', MODE_DEFAULT)})"):
+            st.dataframe(selected_params_table(state["params"]), width="stretch", hide_index=True)
 
     task = detect_task(entries)
     metric = st.selectbox("Recommend the best model by", recommend_options(task), key="auto_metric",
@@ -660,7 +777,8 @@ def render_auto_results(clean):
     st.success(f"🏆 **Recommended: {best}** – best {label} ({value(best):.3f}).{runner}")
     if metric == "Accuracy":
         st.warning("Accuracy rewards models that rarely predict a stroke. Prefer ROC-AUC, F1 or Recall for screening.")
-    st.caption(f"Training ID **{sid}** · {state['created']} · {state['source']} · {len(entries)} models · {state['rows']:,} patients "
+    st.caption(f"Training ID **{sid}** · {state['created']} · {state['source']} · {state.get('param_mode', MODE_DEFAULT).lower()} · "
+               f"{len(entries)} models · {state['rows']:,} patients "
                f"({int((1 - AUTO_TEST_SIZE) * 100)}/{int(AUTO_TEST_SIZE * 100)} stratified split, balancing on the "
                f"training set only) · {state['total']:.1f}s total")
 
@@ -694,6 +812,55 @@ def render_auto_results(clean):
     st.caption(f"The Predict page will pre-select **{key}**." if chosen != best
                else f"The Predict page will pre-select the recommended model (**{key}**).")
     render_model_report(key, entries[chosen])
+
+
+def selected_params_table(params):
+    """One row per algorithm: the hyperparameters that will be (or were) used."""
+    return pd.DataFrame([{
+        "Algorithm": a,
+        "Hyperparameters": describe_params(a, params[a]),
+        "Class imbalance": _fmt_val(hp(a, params[a], "imbalance")),
+        "Preprocessing": AUTO_PREPROCESSING.get(a, "Label encoding"),
+        "Changed from default": ", ".join(changed_params(a, params[a])) or "—"} for a in ALGOS])
+
+
+def _reset_custom_params():
+    for k in [k for k in st.session_state if k.startswith("hp_")]:
+        del st.session_state[k]  # widgets fall back to their recommended defaults
+
+
+def render_algo_controls(algo):
+    """Widgets for one algorithm's hyperparameters. Returns the raw values; defaults are never mutated."""
+    vals = {}
+    for s in PARAM_SPECS[algo]:
+        k = f"hp_{algo}_{s['key']}"
+        if s["kind"] == "choice":
+            vals[s["key"]] = st.selectbox(s["label"], s["options"], index=s["options"].index(s["default"]),
+                                          key=k, help=s.get("help"), format_func=_fmt_val)
+        else:
+            vals[s["key"]] = st.number_input(s["label"], min_value=s["lo"], max_value=s["hi"], value=s["default"],
+                                             step=s["step"], format=s.get("fmt"), key=k, help=s.get("help"))
+    return vals
+
+
+def render_parameter_section(n_rows):
+    """Choose recommended or custom hyperparameters. Returns (mode, params per algorithm, validation errors)."""
+    mode = st.radio("Model parameters", [MODE_DEFAULT, MODE_CUSTOM], horizontal=True, key="param_mode",
+                    help="Custom values apply only to the next training session; the recommended defaults are never changed.")
+    if mode == MODE_DEFAULT:
+        st.caption("Using the recommended, curated hyperparameters for every algorithm.")
+        return mode, {a: dict(DEFAULT_PARAMS[a]) for a in ALGOS}, []
+    with st.expander("Customize hyperparameters", expanded=True):
+        st.button("↩️ Reset all to recommended", on_click=_reset_custom_params)
+        raw = {}
+        for tab, algo in zip(st.tabs(ALGOS), ALGOS):
+            with tab:
+                raw[algo] = render_algo_controls(algo)
+    n_train = int(n_rows * (1 - AUTO_TEST_SIZE))
+    errors = [e for a in ALGOS for e in validate_params(a, raw[a], n_train)]
+    if errors:
+        return mode, raw, errors
+    return mode, {a: coerce_params(a, raw[a]) for a in ALGOS}, []
 
 
 def page_auto_train():
@@ -735,22 +902,21 @@ def page_auto_train():
     st.caption(f"✅ {len(clean):,} patients ready for training ({n_pos:,} stroke / {len(clean) - n_pos:,} no stroke).")
 
     section("2 · Train")
-    with st.expander("What will be trained"):
-        rows = []
-        for a in ALGOS:
-            c = AUTO_CONFIGS[a]
-            hp = ([f"{c['n_estimators']} trees"] if "trees" in USES[a] else []) + \
-                 ([f"max depth {c['max_depth']}"] if "depth" in USES[a] else [])
-            rows.append({"Algorithm": a, "Hyperparameters": ", ".join(hp) or AUTO_NOTES.get(a, "defaults"),
-                         "Class imbalance": c["imbalance"].replace(" (training set only)", ""),
-                         "Preprocessing": AUTO_PREPROCESSING.get(a, "Label encoding")})
-        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
-        st.caption("Shared steps: `Id` dropped, incomplete rows removed, stratified split before any balancing "
-                   "(no leakage). Settings are curated defaults, not tuned on your data.")
-    if st.button("🚀 Train Models", type="primary", width="stretch"):
+    mode, params, param_errors = render_parameter_section(len(clean))
+    for msg in param_errors:
+        st.error(msg)
+    if param_errors:
+        st.warning("Fix the parameters above to enable training.")
+    else:
+        with st.expander(f"What will be trained – {mode.lower()}", expanded=mode == MODE_CUSTOM):
+            st.dataframe(selected_params_table(params), width="stretch", hide_index=True)
+            st.caption("Shared steps: `Id` dropped, incomplete rows removed, stratified split before any balancing "
+                       "(no leakage). Recommended settings are curated defaults, not tuned on your data. "
+                       "These exact values are saved with every model and its Training ID.")
+    if st.button("🚀 Train Models", type="primary", width="stretch", disabled=bool(param_errors)):
         sig = st.session_state.get("auto_upload_sig")
         source = (sig[0] if sig else "uploaded file") if "uploaded_df" in st.session_state else "bundled dataset"
-        run_auto_training(clean, source)
+        run_auto_training(clean, source, params, mode)
     render_auto_results(clean)
 
 

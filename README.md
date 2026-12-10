@@ -38,6 +38,14 @@ Settings are fixed, curated defaults, not a per-dataset hyperparameter search:
 | K-Nearest Neighbors | instance-based | k=15 | up-sampling | one-hot + scaling |
 | Naive Bayes | probabilistic | Gaussian | up-sampling | one-hot + scaling |
 
+### Parameter customization
+Under **2 · Train**, choose **Recommended defaults** (the table above) or **Custom parameters**.
+Custom mode shows one tab per algorithm with its hyperparameters (e.g. trees, depth, learning rate,
+C, kernel, k, imbalance handling), validates every value, and previews the final settings, with
+changes from the defaults flagged, before training. Custom values apply only to the session they
+are trained in; the defaults are never modified. The exact hyperparameters used are stored with
+each model and its Training ID, and are shown under "Hyperparameters used" in the results.
+
 The last three complement the tree and linear models. Their categorical columns are one-hot
 encoded inside the model, so Predict feeds them the same inputs as every other model. The SVM
 has no probability output, so its stroke score is a sigmoid of its decision margin.
